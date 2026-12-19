@@ -45,6 +45,25 @@ function normaliseMsisdn(value) {
 }
 
 /**
+ * Names listed in KOGAN_PAUSED are reported as paused instead of being
+ * fetched (for example when the line has no active service).
+ *   KOGAN_PAUSED=MUM
+ */
+function parsePausedNames(env) {
+  const out = [];
+  const seen = new Set();
+  for (const entry of String((env && env.KOGAN_PAUSED) || '').split(/[,\n;]+/)) {
+    const name = entry.trim();
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+  }
+  return out;
+}
+
+/**
  * Optional owner names, keyed by phone number. Both forms work:
  *   KOGAN_OWNERS=0400000001:Alice,0400000002:Bob
  *   KOGAN_NAME_1=Alice      (paired with KOGAN_MSISDN_1 / KOGAN_PIN_1)
@@ -84,6 +103,7 @@ function collectAccounts(env) {
   const accounts = [];
   const seen = new Set();
   const owners = collectOwnerMap(env);
+  const pausedKeys = new Set(parsePausedNames(env).map((n) => n.toLowerCase()));
 
   const push = (msisdn, pin, name, source) => {
     const mobile = normaliseMsisdn(msisdn);
@@ -93,7 +113,8 @@ function collectAccounts(env) {
     if (seen.has(key)) return;
     seen.add(key);
     const owner = (name && String(name).trim()) || owners.get(mobile) || null;
-    accounts.push({ msisdn: mobile, pin: code, name: owner, source });
+    const paused = !!owner && pausedKeys.has(String(owner).trim().toLowerCase());
+    accounts.push({ msisdn: mobile, pin: code, name: owner, source, paused });
   };
 
   const list = env.KOGAN_ACCOUNTS || env.KOGAN_ACCOUNT || '';
@@ -129,4 +150,12 @@ function resolveEnvPath(cwd, explicit) {
   return path.join(cwd, '.env');
 }
 
-module.exports = { parseEnvFile, loadEnv, collectAccounts, collectOwnerMap, normaliseMsisdn, resolveEnvPath };
+module.exports = {
+  parseEnvFile,
+  loadEnv,
+  collectAccounts,
+  collectOwnerMap,
+  parsePausedNames,
+  normaliseMsisdn,
+  resolveEnvPath,
+};

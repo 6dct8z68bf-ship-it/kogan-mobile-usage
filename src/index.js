@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 
-const { loadEnv, collectAccounts, resolveEnvPath } = require('./env');
+const { loadEnv, collectAccounts, parsePausedNames, resolveEnvPath } = require('./env');
 const { parseUsageHtml } = require('./parse-usage');
 const { cleanUsage } = require('./clean-usage');
 const {
@@ -19,6 +19,7 @@ const {
 } = require('./archive-index');
 const { renderReport } = require('./render-report');
 const { fetchUsageForAccount, KoganError, maskMsisdn } = require('./kogan-client');
+const { loadDetailStore, saveDetailStore, mergeRowsByDay, sanitiseRows } = require('./detail-store');
 const { createTranslator, usageText, normalizeLang, DEFAULT_LANG } = require('./i18n');
 
 const TYPE_MAP = {
@@ -51,6 +52,8 @@ const VALUE_FLAGS = new Set([
   'archive-every-months',
   'archive-today',
   'base-url',
+  'state-file',
+  'data-file',
 ]);
 
 /** Command line errors carry a message key so they can be translated later. */
@@ -234,6 +237,29 @@ function openFile(filePath) {
   }
 }
 
+/**
+ * Small cross-run state kept on the published site (pages/state.json). It only
+ * carries the timestamp of the last successful detail fetch per account, keyed
+ * by the masked phone number so the public file never holds a full number.
+ */
+function loadStateFile(file) {
+  const empty = { accounts: {} };
+  if (!file) return empty;
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (data && typeof data === 'object' && data.accounts && typeof data.accounts === 'object') return data;
+  } catch {
+    /* missing or unreadable: the timestamps are optional, carry on empty */
+  }
+  return empty;
+}
+
+function saveStateFile(file, state) {
+  if (!file) return;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+}
+
 function analyseParsed(parsed, settings, scope) {
   const analysis = cleanUsage(parsed, {
     mbBase: settings.mbBase,
@@ -353,6 +379,8 @@ async function main() {
         '--archive-every-months'
       ),
       baseUrl: pick(options.values['base-url'], env.KOGAN_BASE_URL, ''),
+      stateFile: pick(options.values['state-file'], env.KOGAN_STATE_FILE, ''),
+      dataFile: pick(options.values['data-file'], env.KOGAN_DATA_FILE, ''),
     };
   } catch (err) {
     if (!(err instanceof CliError)) throw err;
@@ -375,10 +403,17 @@ async function main() {
     ? path.resolve(cwd, settings.archiveIndex || path.join(archiveDir, 'archives.json'))
     : '';
   const baseUrl = settings.baseUrl ? `${String(settings.baseUrl).replace(/\/+$/, '')}/` : '';
+  const stateFile = settings.stateFile ? path.resolve(cwd, settings.stateFile) : '';
+  const dataFile = settings.dataFile ? path.resolve(cwd, settings.dataFile) : '';
   const today = pick(options.values['archive-today'], '', formatNowSydney().slice(0, 10));
 
   const analyses = [];
+  const fallbackAccounts = [];
   const failures = [];
+  const pausedNames = [];
+  const state = loadStateFile(stateFile);
+  const detailStore = loadDetailStore(dataFile);
+  const generatedAt = formatNowSydney();
   const stamp = fileStamp();
   const uniqueScope = makeScopeFactory();
 
@@ -417,7 +452,17 @@ async function main() {
     });
   } else {
     const accounts = collectAccounts(env);
-    if (accounts.length === 0) {
+    const pausedList = parsePausedNames(env);
+    const activeAccounts = accounts.filter((a) => !a.paused);
+    for (const a of accounts) {
+      if (a.paused && a.name) pausedNames.push(a.name);
+    }
+    for (const name of pausedList) {
+      if (!pausedNames.some((n) => n.toLowerCase() === String(name).toLowerCase())) {
+        pausedNames.push(name);
+      }
+    }
+    if (accounts.length === 0 && pausedList.length === 0) {
       log(t('noAccounts'));
       log(t('noAccountsCopy', path.relative(cwd, envPath) || '.env'));
       log(t('noAccountsExample'));
@@ -427,16 +472,71 @@ async function main() {
       return;
     }
 
-    log(t('envLoaded', path.relative(cwd, envPath) || '.env', accounts.length));
+    log(t('envLoaded', path.relative(cwd, envPath) || '.env', activeAccounts.length));
     log(t('fetchSettings', settings.months, settings.type));
+    if (pausedNames.length) log(t('pausedAccounts', pausedNames.join(', ')));
     log('');
 
-    for (const account of accounts) {
+    if (activeAccounts.length === 0) {
+      log(t('noData'));
+      process.exitCode = 2;
+      return;
+    }
+
+    const addFallback = (account, dashboard, errorCode, errorMessage) => {
+      const key = maskMsisdn(account.msisdn);
+      const previous = state.accounts[key] && state.accounts[key].lastDetailAt;
+      const stored =
+        dataFile && detailStore.accounts[key] && Array.isArray(detailStore.accounts[key].rows)
+          ? detailStore.accounts[key]
+          : null;
+      const position = analyses.length + fallbackAccounts.length + 1;
+      const scope = accountScope(settings, position, account.msisdn, uniqueScope);
+
+      // If this account succeeded before, rebuild its last known detail from the
+      // snapshot so the report can still show it, clearly marked as not current.
+      let staleAnalysis = null;
+      if (stored && stored.rows.length) {
+        const synthetic = {
+          ok: true,
+          account: account.msisdn,
+          form: {
+            type: { label: settings.type, value: settings.type },
+            months: { label: String(settings.months), value: String(settings.months) },
+          },
+          footer: null,
+          note: '',
+          columns: [],
+          rows: stored.rows,
+        };
+        staleAnalysis = analyseParsed(synthetic, settings, scope);
+        staleAnalysis.msisdn = account.msisdn;
+        staleAnalysis.owner = account.name || null;
+        staleAnalysis.requestedType = settings.type;
+        staleAnalysis.requestedMonths = settings.months;
+      }
+
+      fallbackAccounts.push({
+        account: account.msisdn,
+        owner: account.name || null,
+        scope,
+        dashboard,
+        errorCode,
+        errorMessage,
+        fetchedAt: generatedAt,
+        lastDetailAt: previous || (stored && stored.lastDetailAt) || null,
+        staleAnalysis,
+      });
+    };
+
+    for (const account of activeAccounts) {
       const masked = maskMsisdn(account.msisdn);
       const label = account.name ? `${account.name} (${masked})` : masked;
+      // Never log the full number: the workflow tees stdout to a public log.
+      const who = account.name ? `${account.name} · ${masked}` : masked;
       log(t('loggingIn', label));
       try {
-        const { html } = await fetchUsageForAccount({
+        const { html, dashboard } = await fetchUsageForAccount({
           msisdn: account.msisdn,
           pin: account.pin,
           months: settings.months,
@@ -455,22 +555,40 @@ async function main() {
         const parsed = parseUsageHtml(html);
         if (!parsed.ok) {
           const message = parseErrorMessage(t, parsed);
-          failures.push({ label, message });
-          log(t('accountFailed', message));
+          const code = parsed.error || 'DETAIL_UNAVAILABLE';
+          if (dashboard && dashboard.ok) {
+            addFallback(account, dashboard, code, message);
+            log(t('detailFallback', who, code, dashboard.usedText, dashboard.allowanceText));
+          } else {
+            failures.push({ label, message });
+            log(t('accountFailed', message));
+          }
+          log('');
           continue;
         }
 
+        const key = maskMsisdn(account.msisdn);
+        const previousRows =
+          dataFile && detailStore.accounts[key] && Array.isArray(detailStore.accounts[key].rows)
+            ? detailStore.accounts[key].rows
+            : [];
+        // Keep every older day the snapshot already holds; the days in this
+        // fetch replace their previous copy.
+        const mergedRows = dataFile ? mergeRowsByDay(previousRows, parsed.rows) : parsed.rows;
         const scope = accountScope(settings, analyses.length + 1, parsed.account || account.msisdn, uniqueScope);
-        const analysis = analyseParsed(parsed, settings, scope);
+        const analysis = analyseParsed({ ...parsed, rows: mergedRows }, settings, scope);
         analysis.msisdn = account.msisdn;
         analysis.owner = account.name || null;
         analysis.requestedType = settings.type;
         analysis.requestedMonths = settings.months;
         analyses.push(analysis);
-        // The label parsed back from the Kogan page is a full phone number, so
-        // it must never reach stdout: the workflow tees this output straight
-        // into the (public) Actions log. Always log the masked form.
-        const who = account.name ? `${account.name} · ${masked}` : masked;
+        if (dataFile) {
+          detailStore.accounts[key] = {
+            rows: sanitiseRows(mergedRows),
+            lastDetailAt: generatedAt,
+          };
+          detailStore.updatedAt = generatedAt;
+        }
         log(
           t(
             'accountOk',
@@ -483,18 +601,34 @@ async function main() {
         );
       } catch (err) {
         const message = err instanceof KoganError ? `${err.code}: ${err.message}` : err.message;
-        failures.push({ label, message });
-        log(t('accountFailed', message));
+        const dashboard = err && err.dashboard;
+        const code = err instanceof KoganError ? err.code : 'FETCH_FAILED';
+        if (dashboard && dashboard.ok) {
+          addFallback(account, dashboard, code, message);
+          log(t('detailFallback', who, code, dashboard.usedText, dashboard.allowanceText));
+        } else {
+          failures.push({ label, message });
+          log(t('accountFailed', message));
+        }
       }
       log('');
     }
   }
 
-  if (analyses.length === 0) {
+  if (analyses.length === 0 && fallbackAccounts.length === 0) {
     log(t('noData'));
     for (const f of failures) log(t('failedItem', f.label, f.message));
     process.exitCode = 2;
     return;
+  }
+
+  // Only a successful detail fetch refreshes the per-account timestamp; a
+  // dashboard-only run keeps the previous value so the report can say when the
+  // daily detail last worked.
+  for (const a of analyses) {
+    if (!a.msisdn) continue;
+    const key = maskMsisdn(a.msisdn);
+    state.accounts[key] = Object.assign({}, state.accounts[key], { lastDetailAt: generatedAt });
   }
 
   /*
@@ -556,13 +690,15 @@ async function main() {
 
   const html = renderReport({
     analyses,
-    generatedAt: formatNowSydney(),
+    fallbackAccounts,
+    generatedAt,
     archiveNav: archive.nav,
     lang,
     redact: settings.redact,
     hideNames: settings.hideNames,
     maskNumbers: settings.maskNumbers,
     settings,
+    pausedAccounts: pausedNames,
     sourceLabel: 'accounts.koganmobile.com.au/service/usage',
   });
 
@@ -570,11 +706,20 @@ async function main() {
   fs.writeFileSync(outFile, html, 'utf8');
   log(t('reportWritten', outFile));
 
+  // The workflow only deploys when the run succeeds; keeping the file untouched
+  // on a failed run mirrors that.
+  if (stateFile && failures.length === 0) {
+    saveStateFile(stateFile, state);
+  }
+  if (dataFile && failures.length === 0) {
+    saveDetailStore(dataFile, detailStore);
+  }
+
   if (archive.file) {
     const shown = path.relative(cwd, archive.file) || archive.file;
-    if (failures.length) {
-      // A frozen copy missing an account would be missing it for good, so it waits
-      // for a run where every account came through.
+    if (failures.length || fallbackAccounts.length) {
+      // A frozen copy missing an account (or its detail) would be missing it
+      // for good, so it waits for a run where every account came through.
       log(t('archiveFreezeDeferred', shown));
     } else {
       fs.mkdirSync(path.dirname(archive.file), { recursive: true });
