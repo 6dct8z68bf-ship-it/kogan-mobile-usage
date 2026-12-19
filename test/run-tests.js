@@ -11,7 +11,10 @@ const { parseDurationOrSize, toMb } = require('../src/units');
 const { parseUsageHtml } = require('../src/parse-usage');
 const { cleanUsage, buildProjection } = require('../src/clean-usage');
 const { renderReport, fmtMb, groupByMonth } = require('../src/render-report');
-const { parseEnvFile, collectAccounts } = require('../src/env');
+const { parseEnvFile, collectAccounts, parsePausedNames } = require('../src/env');
+const { isWafBlockPage, extractSupportId } = require('../src/kogan-client');
+const { parseDashboardUsage } = require('../src/parse-dashboard');
+const { mergeRowsByDay, sanitiseRows } = require('../src/detail-store');
 const { maskPhoneNumber } = require('../src/mask');
 const archiveIndex = require('../src/archive-index');
 
@@ -101,12 +104,14 @@ test('parse multiple accounts from KOGAN_ACCOUNTS', () => {
     pin: '123456',
     name: null,
     source: 'KOGAN_ACCOUNTS',
+    paused: false,
   });
   assert.deepStrictEqual(accounts[1], {
     msisdn: '0455555555',
     pin: '654321',
     name: null,
     source: 'KOGAN_ACCOUNTS',
+    paused: false,
   });
 });
 
@@ -752,6 +757,165 @@ test('a run freezes a copy of the report it just published', () => {
     1
   );
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('paused names are parsed and marked on accounts', () => {
+  const env = {
+    KOGAN_ACCOUNTS: '0400123456:999999:DAD,0400234567:888888:MUM',
+    KOGAN_PAUSED: 'MUM',
+  };
+  assert.deepStrictEqual(parsePausedNames(env), ['MUM']);
+  const accounts = collectAccounts(env);
+  assert.strictEqual(accounts.length, 2);
+  assert.strictEqual(accounts[0].paused, false);
+  assert.strictEqual(accounts[1].paused, true);
+  assert.deepStrictEqual(parsePausedNames({ KOGAN_PAUSED: 'mum, DAD;mum' }), ['mum', 'DAD']);
+});
+
+test('renderReport shows paused accounts without dropping totals', () => {
+  const html = fs.readFileSync(FIXTURE, 'utf8');
+  const analysis = cleanUsage(parseUsageHtml(html), { minMb: 1, highlightMb: 50, highlightDayMb: 600 });
+  analysis.scope = 'account-1';
+  analysis.months = 6;
+  analysis.type = 'Data';
+  const out = renderReport({
+    analyses: [analysis],
+    generatedAt: '2026-12-04 10:00 (Australia/Sydney)',
+    settings: { mbBase: 1048576, minMb: 1, highlightMb: 50, highlightDayMb: 600 },
+    pausedAccounts: ['MUM'],
+  });
+  assert.ok(out.includes('paused-note'));
+  assert.ok(out.includes('data-paused-accounts="MUM"'));
+  assert.ok(out.includes('服務暫停中') || out.includes('Paused service'));
+  assert.ok(out.includes('MUM'));
+});
+
+test('F5 WAF rejection page is recognised with its support ID', () => {
+  const page =
+    'The requested URL was rejected. Please consult with your administrator.\n\nYour support ID is: 13177458653705444765';
+  assert.strictEqual(isWafBlockPage(page), true);
+  assert.strictEqual(extractSupportId(page), '13177458653705444765');
+  assert.strictEqual(isWafBlockPage('<html>ok</html>'), false);
+  assert.strictEqual(extractSupportId('<html>ok</html>'), null);
+});
+
+const DASHBOARD_HTML = `<!DOCTYPE html><html><body>
+<div class="easy-pie-chart easy-pie-chart--tall col-sm-6">
+  <p><small>Data used</small></p>
+  <div class="number bounce col-xs-6" data-percent="0%" data-color="#ee433a" >
+    <canvas height="132" width="132" style="height: 120px; width: 120px;"></canvas>
+    <p>15GB</p>
+    <small>
+      of
+      230GB
+    </small>
+  </div>
+</div>
+</body></html>`;
+
+test('parseDashboardUsage reads the Data used pie chart', () => {
+  const d = parseDashboardUsage(DASHBOARD_HTML);
+  assert.strictEqual(d.ok, true);
+  assert.strictEqual(d.usedText, '15GB');
+  assert.strictEqual(d.allowanceText, '230GB');
+  approx(d.usedMb, 15 * 1024);
+  approx(d.allowanceMb, 230 * 1024);
+  assert.strictEqual(parseDashboardUsage('<html><body>no chart</body></html>').ok, false);
+});
+
+test('renderReport disables the daily chart for a dashboard-only account', () => {
+  const out = renderReport({
+    analyses: [],
+    fallbackAccounts: [
+      {
+        account: '0412345678',
+        owner: 'KID1',
+        scope: 'account-1',
+        dashboard: { ok: true, usedText: '15GB', allowanceText: '230GB', usedMb: 15360, allowanceMb: 235520 },
+        errorCode: 'WAF_BLOCKED',
+        errorMessage: 'Request rejected by the site WAF',
+        fetchedAt: '2026-12-19 11:00 (Australia/Sydney)',
+        lastDetailAt: '2026-12-03 07:10 (Australia/Sydney)',
+      },
+    ],
+    generatedAt: '2026-12-19 11:00 (Australia/Sydney)',
+    settings: { mbBase: 1048576, minMb: 1, highlightMb: 50, highlightDayMb: 600 },
+  });
+  assert.ok(out.includes('data-fallback="true"'));
+  assert.ok(out.includes('data-detail-unavailable="true"'));
+  assert.ok(out.includes('aria-disabled="true"'));
+  assert.ok(out.includes('data-fallback-accounts="1"'));
+  assert.ok(out.includes('15GB'));
+  assert.ok(out.includes('230GB'));
+  assert.ok(out.includes('2026-12-03 07:10'));
+  assert.ok(out.includes('WAF_BLOCKED'));
+  // No interactive chart or day-detail controls are rendered for this account.
+  const start = out.indexOf('data-fallback="true"');
+  assert.ok(start !== -1);
+  const section = out.slice(start, out.indexOf('</section>', start) + '</section>'.length);
+  assert.ok(!section.includes('class="chart-row"'));
+  assert.ok(!section.includes('data-filter-bar'));
+});
+
+test('detail snapshot keeps old days, replaces fresh days and masks numbers', () => {
+  const old = [
+    { date: '01/10/2026', time: '10:00:00', type: 'Domestic Data', country: 'Australia', number: 'Internet', durationMB: '10 MB', charged: 'From Pack' },
+    { date: '09/10/2026', time: '16:00:00', type: 'Domestic Data', country: 'Australia', number: 'Internet', durationMB: '5 MB', charged: 'From Pack' },
+  ];
+  const fresh = [
+    { date: '09/10/2026', time: '16:00:00', type: 'Domestic Data', country: 'Australia', number: 'Internet', durationMB: '6 MB', charged: 'From Pack' },
+    { date: '10/10/2026', time: '09:00:00', type: 'Australia Mobile', country: 'Australia', number: '61400000001', durationMB: '00:03', charged: '$0.00' },
+  ];
+  const merged = mergeRowsByDay(old, fresh);
+  assert.strictEqual(merged.length, 3);
+  assert.ok(merged.some((r) => r.date === '01/10/2026'));
+  assert.ok(merged.some((r) => r.date === '09/10/2026' && r.durationMB === '6 MB'));
+  assert.ok(!merged.some((r) => r.date === '09/10/2026' && r.durationMB === '5 MB'));
+
+  const safe = sanitiseRows(merged);
+  assert.strictEqual(safe.find((r) => r.number === '61400000001'), undefined);
+  assert.ok(safe.some((r) => r.number === '614*****001'));
+});
+
+test('fallback account with a snapshot shows last successful detail marked stale', () => {
+  const html = fs.readFileSync(FIXTURE, 'utf8');
+  const parsed = parseUsageHtml(html);
+  const staleAnalysis = cleanUsage(parsed, { minMb: 1, highlightMb: 50, highlightDayMb: 600 });
+  staleAnalysis.scope = 'account-1';
+  staleAnalysis.msisdn = '0412345678';
+  staleAnalysis.owner = 'KID1';
+  staleAnalysis.requestedMonths = 6;
+  staleAnalysis.requestedType = 'Data';
+
+  const out = renderReport({
+    analyses: [],
+    fallbackAccounts: [
+      {
+        account: '0412345678',
+        owner: 'KID1',
+        scope: 'account-1',
+        dashboard: { ok: true, usedText: '15GB', allowanceText: '230GB', usedMb: 15360, allowanceMb: 235520 },
+        errorCode: 'WAF_BLOCKED',
+        errorMessage: 'blocked by the site WAF',
+        fetchedAt: '2026-12-19 11:00 (Australia/Sydney)',
+        lastDetailAt: '2026-12-03 07:10 (Australia/Sydney)',
+        staleAnalysis,
+      },
+    ],
+    generatedAt: '2026-12-19 11:00 (Australia/Sydney)',
+    settings: { mbBase: 1048576, minMb: 1, highlightMb: 50, highlightDayMb: 600 },
+    maskNumbers: true,
+  });
+  assert.ok(out.includes('data-stale-account="true"'));
+  assert.ok(out.includes('data-stale-detail="true"'));
+  assert.ok(out.includes('data-stale-accounts="1"'));
+  assert.ok(out.includes('Last successful data') || out.includes('上次成功資料'));
+  assert.ok(out.includes('2026-12-03 07:10'));
+  assert.ok(out.includes('15GB') && out.includes('230GB'));
+  assert.ok(out.includes('may not match the older detail below') || out.includes('與下方舊明細可能不一致'));
+  // The snapshot's detail chart is rendered (not disabled).
+  assert.ok(out.includes('class="chart-row"'));
+  assert.ok(!out.includes('data-fallback="true"'));
 });
 
 process.stdout.write(`\n${passed} passed, ${failed} failed\n`);

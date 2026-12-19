@@ -729,7 +729,49 @@ function renderRules(analysis) {
 ${extras.length ? `      <p class="foot-note">${extras.join('<span class="i18n-zh">・</span><span class="i18n-en"> &middot; </span>')}。</p>\n` : ''}`;
 }
 
-function renderAccountSection(analysis, index, labelOptions, hideNames) {
+/** Notice for an account rendered from its last successful snapshot. */
+function renderStaleNotice(stale) {
+  const code = stale.errorCode ? String(stale.errorCode) : 'DETAIL_UNAVAILABLE';
+  const reason = describeDetailError(code);
+  const last = stale.lastDetailAt
+    ? `<strong>${esc(stale.lastDetailAt)}</strong>`
+    : `<span class="i18n-zh">未知</span><span class="i18n-en">unknown</span>`;
+  const tried = stale.fetchedAt ? esc(stale.fetchedAt) : '—';
+  return `      <div class="stale-note" data-stale-detail="true" role="status">
+        <p class="stale-note-title">${bi(
+          '本次無法取得每日用量明細，以下顯示上次成功抓取的資料（非最新）',
+          'Daily detail could not be fetched this time; showing the last successful data below (not current)'
+        )}</p>
+        <p class="stale-note-line">${bi('資料截止：', 'Data as of: ')}${last}<span class="i18n-zh">　·　</span><span class="i18n-en"> · </span>${bi(
+    '本次嘗試：',
+    'Attempted: '
+  )}${tried}</p>
+        <p class="stale-note-line">${bi(reason.zh, reason.en)}</p>
+        <p class="detail-disabled-tech"><span class="i18n-zh">技術資訊：</span><span class="i18n-en">Technical detail: </span><code>${esc(
+    code
+  )}</code>${stale.errorMessage ? ` — ${esc(String(stale.errorMessage))}` : ''}</p>
+      </div>`;
+}
+
+/** The fresh dashboard total, shown alongside stale detail. */
+function renderDashboardCard(stale) {
+  const dash = stale.dashboard || {};
+  const used = dash.usedText || '—';
+  const allowance = dash.allowanceText || '—';
+  const fetched = stale.fetchedAt ? esc(stale.fetchedAt) : '—';
+  return `      <div class="cards">
+        <div class="card card--warn">
+          <div class="label">${bi('首頁目前用量（最新）', 'Current plan usage (dashboard, latest)')}</div>
+          <div class="value">${esc(used)} <small>of ${esc(allowance)}</small></div>
+          <div class="sub">${bi('擷取時間：', 'Fetched: ')}${fetched}${bi(
+    '；此為本次最新總用量，與下方舊明細可能不一致。',
+    '; latest total from this run; may not match the older detail below.'
+  )}</div>
+        </div>
+      </div>`;
+}
+
+function renderAccountSection(analysis, index, labelOptions, hideNames, stale = null) {
   const number = accountLabel(analysis, index, labelOptions);
   const owner = ownerLabel(analysis, hideNames);
   // With an owner name the phone number becomes a quieter suffix.
@@ -740,10 +782,16 @@ function renderAccountSection(analysis, index, labelOptions, hideNames) {
     analysis.stats.firstDate && analysis.stats.lastDate
       ? `${analysis.stats.firstDate} → ${analysis.stats.lastDate}`
       : '—';
+  const stalePill = stale
+    ? `<span class="pill pill--warn">${bi('上次成功資料（非最新）', 'Last successful data (not current)')}</span>`
+    : '';
+  const staleNote = stale ? renderStaleNotice(stale) : '';
+  const staleCard = stale ? renderDashboardCard(stale) : '';
 
-  return `    <section class="account" id="${esc(analysis.scope)}">
+  return `    <section class="account" id="${esc(analysis.scope)}"${stale ? ' data-stale-account="true"' : ''}>
       <div class="account-head">
         <h2>${heading}</h2>
+        ${stalePill}
         <span class="pill pill--accent">${bi(period.zh, period.en)}</span>
         <span class="pill">${esc(type)}</span>
         ${
@@ -759,6 +807,8 @@ function renderAccountSection(analysis, index, labelOptions, hideNames) {
     '來源頁面：',
     'Source page: '
   )}accounts.koganmobile.com.au/service/usage</p>
+${staleNote}
+${staleCard}
 ${renderSummaryCards(analysis)}
       <h3 class="block-title">${bi('每日用量', 'Daily usage')}<span class="block-hint">${bi(
         '展開月份，再點日期看當日明細（再點一次收起）',
@@ -863,9 +913,120 @@ ${rows}
     </section>`;
 }
 
+/** A visible note for accounts whose service is paused and was not fetched. */
+function renderPausedAccounts(pausedAccounts, hideNames) {
+  const names = (pausedAccounts || []).map((n) => String(n || '').trim()).filter(Boolean);
+  if (!names.length) return '';
+  const label = hideNames
+    ? bi(`${names.length} 個門號`, `${names.length} account${names.length === 1 ? '' : 's'}`)
+    : names.join(', ');
+  return `    <div class="paused-note" data-paused-accounts="${esc(names.join(','))}">
+      <strong>${bi('服務暫停中：', 'Paused service: ')}</strong>${esc(label)} — ${bi(
+    '目前沒有可抓取的用量資料，已排除在統計之外。',
+    'no usage data can be fetched; excluded from totals.'
+  )}
+    </div>`;
+}
+
+/** Plain-language reason for a failed detail fetch (the code stays as small print). */
+function describeDetailError(code) {
+  const map = {
+    WAF_BLOCKED: {
+      zh: '用量明細頁被網站防火牆攔截（此門號可能暫時沒有可用服務）',
+      en: 'The usage detail page was blocked by the site firewall (the line may have no active service right now).',
+    },
+    USAGE_PAGE_CHANGED: {
+      zh: '用量明細頁格式可能已變更',
+      en: 'The usage detail page layout may have changed.',
+    },
+    USAGE_HTTP_ERROR: {
+      zh: '用量明細頁暫時無法連線',
+      en: 'The usage detail page is temporarily unavailable.',
+    },
+    TABLE_NOT_FOUND: {
+      zh: '用量明細頁找不到用量記錄表',
+      en: 'The usage detail page has no usage table.',
+    },
+    SESSION_LOST: {
+      zh: '登入狀態失效，無法讀取用量明細',
+      en: 'The session expired before the usage detail page could be read.',
+    },
+    NOT_LOGGED_IN: {
+      zh: '登入狀態失效，無法讀取用量明細',
+      en: 'The session expired before the usage detail page could be read.',
+    },
+    FETCH_FAILED: {
+      zh: '網路連線失敗，無法讀取用量明細',
+      en: 'A network error prevented reading the usage detail page.',
+    },
+  };
+  return (
+    map[code] || {
+      zh: '本次無法取得每日用量明細',
+      en: 'Daily usage detail could not be fetched this time.',
+    }
+  );
+}
+
+/** Shown in place of the daily chart when the detail page could not be fetched. */
+function renderDisabledDetail(entry) {
+  const reasonCode = entry.errorCode ? String(entry.errorCode) : 'DETAIL_UNAVAILABLE';
+  const reason = entry.errorMessage ? String(entry.errorMessage) : '';
+  const title = describeDetailError(reasonCode);
+  const lastHtml = entry.lastDetailAt
+    ? `<strong>${esc(entry.lastDetailAt)}</strong>`
+    : `<span class="i18n-zh">尚無成功紀錄</span><span class="i18n-en">no successful fetch recorded</span>`;
+  return `      <div class="detail-disabled" data-detail-unavailable="true" aria-disabled="true">
+        <h3 class="block-title">${bi('每日用量', 'Daily usage')}</h3>
+        <p class="detail-disabled-title">${bi('長條圖與當日明細已停用', 'Daily chart and day details are disabled')}</p>
+        <p class="detail-disabled-note">${bi(title.zh, title.en)}</p>
+        <p class="detail-disabled-note">${bi('最後成功更新：', 'Last successful update: ')}${lastHtml}</p>
+        <p class="detail-disabled-note">${bi(
+          '累積用量與投射需要每日明細，暫時不顯示。',
+          'Cumulative usage and projection need daily detail and are hidden.'
+        )}</p>
+        <p class="detail-disabled-tech"><span class="i18n-zh">技術資訊：</span><span class="i18n-en">Technical detail: </span><code>${esc(
+    reasonCode
+  )}</code>${reason ? ` — ${esc(reason)}` : ''}</p>
+      </div>`;
+}
+
+/**
+ * An account whose detail page was unavailable: only the dashboard total is
+ * known, so the chart area is rendered disabled and clearly marked.
+ */
+function renderFallbackAccountSection(entry, index, labelOptions, hideNames) {
+  const number = accountLabel(entry, index, labelOptions);
+  const owner = ownerLabel(entry, hideNames);
+  const heading = owner ? `${esc(owner)}<span class="acct-num">${esc(number)}</span>` : esc(number);
+  const dash = entry.dashboard || {};
+  const used = dash.usedText || '—';
+  const allowance = dash.allowanceText || '—';
+  const fetched = entry.fetchedAt ? esc(entry.fetchedAt) : '—';
+
+  return `    <section class="account account--fallback" id="${esc(
+    entry.scope || `account-${index + 1}`
+  )}" data-fallback="true" data-detail-unavailable="true">
+      <div class="account-head">
+        <h2>${heading}</h2>
+        <span class="pill pill--warn">${bi('每日明細未更新', 'Daily detail unavailable')}</span>
+      </div>
+      <p class="account-sub">${bi('首頁總用量擷取時間：', 'Dashboard total fetched: ')}${fetched}</p>
+      <div class="cards">
+        <div class="card card--warn">
+          <div class="label">${bi('首頁目前用量', 'Current plan usage (dashboard)')}</div>
+          <div class="value">${esc(used)} <small>of ${esc(allowance)}</small></div>
+          <div class="sub">${bi('目前方案用量，非報告期間合計', 'Current plan usage, not the report period total')}</div>
+        </div>
+      </div>
+${renderDisabledDetail(entry)}
+    </section>`;
+}
+
 /** Build the complete standalone HTML report. */
 function renderReport({
   analyses,
+  fallbackAccounts = [],
   generatedAt,
   archiveNav = null,
   settings = {},
@@ -874,20 +1035,68 @@ function renderReport({
   redact = false,
   hideNames = false,
   maskNumbers = false,
+  pausedAccounts = [],
 }) {
   const labelOptions = { redact, maskNumbers };
-  const body = analyses.map((a, i) => renderAccountSection(a, i, labelOptions, hideNames)).join('\n');
+  const fallback = fallbackAccounts || [];
+  const fallbackSections = fallback.map((entry, i) => {
+    const index = analyses.length + i;
+    if (entry.staleAnalysis) {
+      return renderAccountSection(entry.staleAnalysis, index, labelOptions, hideNames, entry);
+    }
+    return renderFallbackAccountSection(entry, index, labelOptions, hideNames);
+  });
+  const body = analyses
+    .map((a, i) => renderAccountSection(a, i, labelOptions, hideNames))
+    .concat(fallbackSections)
+    .join('\n');
   const defaultLang = normalizeLang(lang) || DEFAULT_LANG;
 
-  const onlyAccount = accountLabel(analyses[0], 0, labelOptions);
+  const totalAccounts = analyses.length + fallback.length;
+  const onlyAccount = totalAccounts === 1 ? accountLabel(analyses[0] || fallback[0], 0, labelOptions) : '';
   const titleZh =
-    analyses.length === 1
+    totalAccounts === 1
       ? `Kogan Mobile 數據用量報告 - ${onlyAccount}`.trim()
       : 'Kogan Mobile 數據用量報告';
   const titleEn =
-    analyses.length === 1
+    totalAccounts === 1
       ? `Kogan Mobile data usage report - ${onlyAccount}`.trim()
       : 'Kogan Mobile data usage report';
+
+  const fallbackLabels = fallback
+    .map((a, i) => accountLabel(a, analyses.length + i, labelOptions))
+    .filter(Boolean);
+  const staleCount = fallback.filter((a) => a.staleAnalysis).length;
+  const plainCount = fallback.length - staleCount;
+  const labelsZh = esc(fallbackLabels.join('、'));
+  const labelsEn = esc(fallbackLabels.join(', '));
+  let fallbackZh;
+  let fallbackEn;
+  if (staleCount > 0 && plainCount === 0) {
+    fallbackZh = `本頁有 ${fallback.length} 個帳號本次無法取得每日用量明細（${labelsZh}）。以下顯示它們上次成功抓取的資料（非最新），並已標明資料截止時間；這些帳號未計入總覽合計。`;
+    fallbackEn = `${fallback.length} account${fallback.length === 1 ? '' : 's'} could not fetch daily detail this time (${labelsEn}). The last successful data is shown below (not current) with its cutoff time; these accounts are excluded from overview totals.`;
+  } else if (staleCount === 0) {
+    fallbackZh = `本頁有 ${fallback.length} 個帳號本次無法取得每日用量明細（${labelsZh}）。這些帳號只顯示「首頁目前用量」，長條圖已停用，且未計入總覽合計。`;
+    fallbackEn = `${fallback.length} account${fallback.length === 1 ? '' : 's'} could not fetch daily detail this time (${labelsEn}). Only the dashboard total is shown for them; the daily chart is disabled and they are excluded from overview totals.`;
+  } else {
+    fallbackZh = `本頁有 ${fallback.length} 個帳號本次無法取得每日用量明細（${labelsZh}）：其中 ${staleCount} 個顯示上次成功抓取的資料（非最新，已標明截止時間），其餘 ${plainCount} 個只顯示「首頁目前用量」。這些帳號均未計入總覽合計。`;
+    fallbackEn = `${fallback.length} account${fallback.length === 1 ? '' : 's'} could not fetch daily detail this time (${labelsEn}): ${staleCount} show the last successful data (not current, cutoff time marked), and ${plainCount} show only the dashboard total. They are excluded from overview totals.`;
+  }
+  const fallbackRestZh = analyses.length
+    ? '其餘帳號正常。'
+    : '目前沒有其他帳號有正常明細。';
+  const fallbackRestEn = analyses.length
+    ? 'The other accounts are up to date.'
+    : 'No other account has current detail.';
+  const fallbackNote = fallback.length
+    ? `    <div class="fallback-note" data-fallback-accounts="${fallback.length}"${
+        staleCount ? ` data-stale-accounts="${staleCount}"` : ''
+      } role="status">
+      <p class="fallback-note-title">${bi('每日用量明細未更新', 'Daily usage detail unavailable')}</p>
+      <p class="i18n-zh">${fallbackZh}${fallbackRestZh}</p>
+      <p class="i18n-en">${fallbackEn} ${fallbackRestEn}</p>
+    </div>`
+    : '';
 
   // Identifies this generated file, so the language the reader picks is only
   // remembered for this report and never leaks into the next one.
@@ -898,7 +1107,9 @@ function renderReport({
     reportId
   )}" data-title-zh="${esc(
     titleZh
-  )}" data-title-en="${esc(titleEn)}" data-count-zh="顯示 {shown} / {total} 筆" data-count-en="Showing {shown} / {total}">
+  )}" data-title-en="${esc(titleEn)}" data-count-zh="顯示 {shown} / {total} 筆" data-count-en="Showing {shown} / {total}"${
+    fallback.length ? ` data-fallback-accounts="${fallback.length}"` : ''
+  }>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -929,8 +1140,9 @@ ${STYLES}
   </header>
   <div class="wrap">
 ${renderArchiveNav(archiveNav)}
+${renderPausedAccounts(pausedAccounts, hideNames)}
 ${renderOverview(analyses, labelOptions, hideNames)}
-${body}
+${fallbackNote ? `${fallbackNote}\n` : ''}${body}
     <p class="page-foot">${bi(
       '此報告由 kogan-mobile-usage 自動產生・資料版權屬 Kogan Mobile・僅供個人用量分析參考',
       'Generated by kogan-mobile-usage - data belongs to Kogan Mobile - for personal usage analysis only'

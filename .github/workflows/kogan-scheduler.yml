@@ -74,6 +74,7 @@ jobs:
           VAR_MIN_MB: ${{ vars.KOGAN_MIN_MB }}
           VAR_HIGHLIGHT_MB: ${{ vars.KOGAN_HIGHLIGHT_MB }}
           VAR_HIGHLIGHT_DAY_MB: ${{ vars.KOGAN_HIGHLIGHT_DAY_MB }}
+          VAR_PAUSED: ${{ vars.KOGAN_PAUSED }}
         run: |
           set -euo pipefail
           if [ -z "${SECRET_ACCOUNTS}" ]; then
@@ -93,6 +94,7 @@ jobs:
             echo "KOGAN_HIGHLIGHT_DAY_MB=${VAR_HIGHLIGHT_DAY_MB:-600}"
             echo "KOGAN_MB_BASE=1048576"
             echo "KOGAN_LANG=${VAR_LANG:-en}"
+            echo "KOGAN_PAUSED=${VAR_PAUSED:-}"
           } > .env
           echo "wrote .env with $(wc -l < .env) settings"
 
@@ -114,6 +116,28 @@ jobs:
           base="${base%/}/"
           echo "PAGES_BASE=${base}" >> "${GITHUB_ENV}"
           mkdir -p pages/archive
+
+          # Small cross-run state (when each account last fetched daily detail).
+          # Missing on the first run; any other failure stops here for the same
+          # reason as the archive list below.
+          code=$(curl -sS -L --retry 5 --retry-all-errors --retry-delay 3 \
+            -o pages/state.json -w '%{http_code}' "${base}state.json?t=$(date +%s)" || echo 000)
+          if [ "${code}" = "404" ]; then
+            rm -f pages/state.json
+          elif [ "${code}" != "200" ]; then
+            echo "::error::cannot read state.json (HTTP ${code}); nothing is published, so nothing is lost"
+            exit 1
+          fi
+
+          # Per-account detail snapshot on the public site (missing on the first run).
+          code=$(curl -sS -L --retry 5 --retry-all-errors --retry-delay 3 \
+            -o pages/data.json -w '%{http_code}' "${base}data.json?t=$(date +%s)" || echo 000)
+          if [ "${code}" = "404" ]; then
+            rm -f pages/data.json
+          elif [ "${code}" != "200" ]; then
+            echo "::error::cannot read data.json (HTTP ${code}); nothing is published, so nothing is lost"
+            exit 1
+          fi
 
           url="${base}archive/archives.json?t=$(date +%s)"
           code=$(curl -sS -L --retry 5 --retry-all-errors --retry-delay 3 \
@@ -164,6 +188,8 @@ jobs:
           # than the previous one ended, so a late run still overlaps.
           node src/index.js --no-save-raw --mask-numbers --out out/usage-report.html \
             --archive-dir pages/archive \
+            --state-file pages/state.json \
+            --data-file pages/data.json \
             --base-url "${PAGES_BASE}" \
             --archive-anchor "${VAR_ARCHIVE_ANCHOR:-2026-10-06}" 2>&1 | tee "${LOG_FILE}"
 

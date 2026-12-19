@@ -276,7 +276,58 @@ tr.row-high td:first-child { box-shadow: inset 4px 0 0 var(--high-line); }
 .check--warn { color: #b42318; font-weight: 600; }
 
 .foot-note { color: var(--muted); font-size: 12.5px; margin: 14px 0 0; }
+.paused-note {
+  margin: 14px 0 0;
+  padding: 10px 14px;
+  border: 1px solid #f6c9d0;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: #7a1220;
+  font-size: 13px;
+}
 .page-foot { color: var(--muted); font-size: 12px; text-align: center; margin-top: 26px; }
+.pill--warn { background: #fffbeb; border-color: #fcd34d; color: #92400e; }
+.card--warn { background: #fffbeb; border-color: #fcd34d; }
+.card--warn .value { color: #92400e; }
+.card .value small { font-size: 13px; font-weight: 500; color: var(--muted); }
+.fallback-note {
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border: 1px solid #fcd34d;
+  border-radius: 10px;
+  background: #fffbeb;
+  color: #7a4a00;
+  font-size: 13px;
+}
+.fallback-note p { margin: 4px 0; }
+.fallback-note-title { font-weight: 650; font-size: 14px; margin: 0 0 4px !important; }
+.stale-note {
+  margin: 10px 0 14px;
+  padding: 12px 14px;
+  border: 1px solid #fcd34d;
+  border-radius: 10px;
+  background: #fffbeb;
+  color: #7a4a00;
+  font-size: 13px;
+}
+.stale-note p { margin: 4px 0; }
+.stale-note-title { font-weight: 650; font-size: 14px; margin: 0 0 4px !important; }
+.stale-note .detail-disabled-tech { color: #8a6a25; }
+.detail-disabled-tech { margin: 8px 0 0; font-size: 11.5px; color: var(--muted); }
+.detail-disabled-tech code { font-size: 11.5px; }
+.detail-disabled {
+  margin-top: 12px;
+  padding: 16px 18px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 10px;
+  background: #f6f7f9;
+  color: var(--muted);
+}
+.detail-disabled h3.block-title { margin-top: 0; }
+.detail-disabled h3.block-title::before { background: #9ca3af; }
+.detail-disabled-title { margin: 0 0 6px; font-weight: 650; color: #7a4a00; font-size: 14px; }
+.detail-disabled-note { margin: 4px 0; font-size: 13px; }
+.detail-disabled-raw { font-size: 12px; word-break: break-word; }
 .empty { padding: 18px; color: var(--muted); font-size: 13.5px; }
 
 @media print {

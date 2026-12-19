@@ -58,6 +58,10 @@ const USAGE = {
                            每隔幾個月凍結一份（預設 5）
       --base-url <url>     報告的公開網址，用來產生絕對連結
       --archive-index <f>  存檔清單路徑（預設 <archive-dir>/archives.json）
+      --state-file <file>  跨執行狀態檔（例如 Pages 的 pages/state.json），
+                           記住每個帳號上次成功取得每日明細的時間
+      --data-file <file>   每帳號明細快照（例如 Pages 的 pages/data.json），
+                           保留已不在 Kogan 六個月窗口內的舊日期
       --open               產生後用系統預設瀏覽器開啟
   -h, --help               顯示本說明
 `,
@@ -103,6 +107,10 @@ Options:
                            freeze a copy every this many months (default 5)
       --base-url <url>     public address of the report, used for absolute links
       --archive-index <f>  path of the archive list (default <archive-dir>/archives.json)
+      --state-file <file>  cross-run state file (for example pages/state.json) that
+                           remembers when each account last fetched daily detail
+      --data-file <file>   per-account detail snapshot (for example pages/data.json)
+                           keeping days that fell out of Kogan's six-month window
       --open               open the report with the default browser
   -h, --help               show this help
 `,
@@ -126,6 +134,7 @@ const MESSAGES = {
 
     envLoaded: (file, count) => `讀取 ${file}：共 ${count} 個門號`,
     fetchSettings: (months, type) => `抓取參數：近 ${months} 個月 / ${type}`,
+    pausedAccounts: (names) => `服務暫停中（不抓取）：${names}`,
     archiveIndexUnreadable: (file, message) =>
       `存檔清單 ${file} 無法讀取（${message}）：為避免發佈一份少了存檔的網站，這次不產生報告`,
     archiveFrozen: (file, from, to) => `已凍結存檔：${file}（涵蓋 ${from} → ${to}）`,
@@ -137,6 +146,8 @@ const MESSAGES = {
     accountOk: (account, kept, mb, ignored, high) =>
       `  ✓ ${account}：保留 ${kept} 筆 / ${mb} MB，忽略 ${ignored} 筆，high 亮 ${high} 筆`,
     accountFailed: (message) => `  ✗ ${message}`,
+    detailFallback: (account, code, used, allowance) =>
+      `  ! ${account}：每日用量明細無法取得（${code}），改用首頁總用量 ${used} of ${allowance}`,
     noData: '沒有任何可產生報告的資料。',
     reportWritten: (file) => `報告已產生：${file}`,
     failedItems: '以下項目失敗（已跳過）：',
@@ -152,6 +163,9 @@ const MESSAGES = {
     sessionLost: 'session 已失效，無法開啟 usage 頁面。',
     sessionLostAfterQuery: '查詢 usage 後被導回登入頁，session 可能已過期。',
     usagePageChanged: 'usage 頁面找不到 csrfToken，網站版型可能已變更。',
+    usageHttpError: (status) => `usage 頁面回應 HTTP ${status}。`,
+    wafBlocked: (supportId) =>
+      `請求被網站防火牆（WAF）拒絕，Support ID：${supportId}（通常代表該門號目前沒有可用服務，或請求被封鎖）。`,
 
     parseNotLoggedIn: '頁面仍是登入頁，session 可能已失效或登入失敗。',
     parseTableNotFound: (id) => `在 HTML 中找不到 <table id="${id}">。`,
@@ -196,6 +210,7 @@ const MESSAGES = {
 
     envLoaded: (file, count) => `Reading ${file}: ${count} account(s)`,
     fetchSettings: (months, type) => `Fetch settings: last ${months} month(s) / ${type}`,
+    pausedAccounts: (names) => `Paused service (not fetched): ${names}`,
     archiveIndexUnreadable: (file, message) =>
       `Cannot read the archive list ${file} (${message}): refusing to publish a site without its frozen reports`,
     archiveFrozen: (file, from, to) => `Frozen: ${file} (covers ${from} -> ${to})`,
@@ -207,6 +222,8 @@ const MESSAGES = {
     accountOk: (account, kept, mb, ignored, high) =>
       `  ok ${account}: kept ${kept} / ${mb} MB, ignored ${ignored}, highlighted ${high}`,
     accountFailed: (message) => `  failed: ${message}`,
+    detailFallback: (account, code, used, allowance) =>
+      `  ! ${account}: daily detail unavailable (${code}), using dashboard total ${used} of ${allowance}`,
     noData: 'Nothing to report.',
     reportWritten: (file) => `Report written: ${file}`,
     failedItems: 'The following items failed (skipped):',
@@ -222,6 +239,9 @@ const MESSAGES = {
     sessionLost: 'Session expired, cannot open the usage page.',
     sessionLostAfterQuery: 'The usage query redirected back to the sign-in page; the session may have expired.',
     usagePageChanged: 'No csrfToken on the usage page; the site layout may have changed.',
+    usageHttpError: (status) => `The usage page returned HTTP ${status}.`,
+    wafBlocked: (supportId) =>
+      `Request rejected by the site's web application firewall (WAF), support ID: ${supportId} (the line may have no active service, or the request is blocked).`,
 
     parseNotLoggedIn: 'The page is still the sign-in page; the session may have expired or sign-in failed.',
     parseTableNotFound: (id) => `No <table id="${id}"> found in the HTML.`,

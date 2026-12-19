@@ -78,6 +78,8 @@ Node.js LTS if you want this tool to be independent of Codex.
 | `--archive-anchor <date>` | the first freeze is counted from this day (`YYYY-MM-DD`) | earliest date in the report |
 | `--archive-every-months <n>` | freeze a copy every this many months | `5` |
 | `--archive-index <file>` | path of the list of frozen reports | `<archive-dir>/archives.json` |
+| `--state-file <file>` | small JSON state on the site that remembers when each account last fetched daily detail | — |
+| `--data-file <file>` | per-account detail snapshot that keeps older days beyond Kogan's window (masked numbers only) | — |
 | `--base-url <url>` | public address of the report, used for the links | — |
 | `--open` | open the report with the default browser | — |
 
@@ -99,7 +101,7 @@ Examples:
 
 Matching `.env` variables: `KOGAN_MONTHS`, `KOGAN_USAGE_TYPE`, `KOGAN_MIN_MB`,
 `KOGAN_HIGHLIGHT_MB`, `KOGAN_HIGHLIGHT_DAY_MB`, `KOGAN_MB_BASE`, `KOGAN_LANG`,
-`KOGAN_OWNERS`,
+`KOGAN_OWNERS`, `KOGAN_PAUSED`,
 `KOGAN_OUT_FILE`, `KOGAN_ARCHIVE_DIR`, `KOGAN_ARCHIVE_INDEX`,
 `KOGAN_ARCHIVE_ANCHOR`, `KOGAN_ARCHIVE_EVERY_MONTHS`, `KOGAN_BASE_URL`. Command
 line options take precedence over `.env`.
@@ -277,6 +279,35 @@ the six months Kogan shows") and deploys both together. A run that cannot read a
 frozen report stops before publishing anything, so the site keeps the complete
 copy it already has.
 
+If `/service/usage` (the daily detail page) is blocked or unavailable but sign-in
+still works, the run falls back to the "Data used" total on the dashboard. That
+account is excluded from the overview totals, and the workflow still succeeds;
+the next run where the detail page works again returns to the normal full report
+automatically. Login/dashboard failures still fail the run and publish nothing.
+
+Within the affected account section:
+
+- The **latest dashboard total** ("首頁目前用量（最新）") is always shown from this
+  run, even when the detail below is older, with a note that the two may not
+  match.
+- If a previous detail snapshot exists in `data.json`, the section still renders
+  the last successful daily details and charts, clearly marked with the cutoff
+  time (last successful fetch) and a plain-language reason. Accumulated usage and
+  projection are based on that older detail.
+- If no snapshot exists yet, the daily chart is rendered disabled with the same
+  status and only the dashboard total is shown.
+
+A banner at the top of the report names the affected accounts and says which
+ones are showing last-successful data.
+
+Detail retention while a line is failing:
+
+- `data.json` (on Pages, restored and republished each run) holds each account's
+  parsed detail rows by day. A successful fetch replaces the days it covers and
+  keeps older days, so days that fall out of Kogan's six-month window are not
+  lost and are merged back into later reports. Fallback runs never touch that
+  account's snapshot. Phone numbers in the rows are masked before writing.
+
 It runs at `17 */3 * * *` UTC — every three hours, at 17 minutes past, which is
 02:17, 05:17, 08:17, 11:17, 14:17, 17:17, 20:17 and 23:17 in Sydney. The minute is
 deliberately not `0`: GitHub's scheduler is at its busiest exactly on the hour,
@@ -370,6 +401,7 @@ Variables**. Anything omitted falls back to the default in the table:
 | `KOGAN_HIGHLIGHT_MB` | `50` |
 | `KOGAN_HIGHLIGHT_DAY_MB` | `600` |
 | `KOGAN_LANG` | `en` |
+| `KOGAN_PAUSED` | empty; owner names whose service is paused (not fetched, shown as paused in the report) |
 | `KOGAN_ARCHIVE_ANCHOR` | `2026-10-06` (the first freeze is counted from it) |
 | `KOGAN_PAGES_URL` | worked out from the repository name; set it only for a custom domain |
 
@@ -396,6 +428,7 @@ in the workflow log.
 | `LOGIN_FAILED` | Wrong phone number or PIN. Check that the PIN is 6 digits and that the number is written the way you type it on the site |
 | `LOGIN_PAGE_CHANGED` | No `csrfToken` on the sign-in page; the site layout changed and `src/kogan-client.js` needs updating |
 | `USAGE_PAGE_CHANGED` | No `csrfToken` on the usage page; same as above |
+| `WAF_BLOCKED` | An F5 BIG-IP ASM rejection page ("The requested URL was rejected", with a support ID). The line may have no active service; if it is paused, add its owner name to `KOGAN_PAUSED` instead of retrying |
 | `SESSION_LOST` | Redirected back to the sign-in page; usually a dropped session, just re-run |
 | `TABLE_NOT_FOUND` | The `service-usage-history` table is missing; the layout may have changed, or there is no usage data |
 | Footer cross-check fails | The parsed data does not match the site total. Use `--save-raw` to keep the HTML and inspect it |
